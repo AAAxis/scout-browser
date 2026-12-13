@@ -5,11 +5,17 @@
 #include "chrome/renderer/monti/monti_fingerprint_injector.h"
 
 #include "base/strings/strcat.h"
+#include "third_party/blink/public/platform/scheduler/web_agent_group_scheduler.h"
 #include "third_party/blink/public/platform/web_string.h"
 #include "third_party/blink/public/web/web_document.h"
 #include "third_party/blink/public/web/web_local_frame.h"
 #include "third_party/blink/public/web/web_script_source.h"
 #include "url/gurl.h"
+#include "v8/include/v8-context.h"
+#include "v8/include/v8-isolate.h"
+#include "v8/include/v8-local-handle.h"
+#include "v8/include/v8-object.h"
+#include "v8/include/v8-primitive.h"
 
 namespace monti {
 
@@ -31,22 +37,38 @@ constexpr char kSpoofBody[] = R"JS(
 
   // ---- native-looking toString() masking ----------------------------------
   const _nativeToString = Function.prototype.toString;
-  const _masks = new WeakMap();
+  // Pins a collection's methods on the instance, so a page that later replaces
+  // e.g. WeakSet.prototype.has cannot watch or alter our private state.
+  const pin = (store) => {
+    for (const k of ['get', 'set', 'has', 'add', 'delete']) {
+      if (store[k]) { Object.defineProperty(store, k, { value: store[k] }); }
+    }
+    return store;
+  };
+  const _masks = pin(new WeakMap());
   const _patchedToString = function toString() {
     if (_masks.has(this)) { return _masks.get(this); }
     return _nativeToString.call(this);
   };
   _masks.set(_patchedToString, 'function toString() { [native code] }');
   try { Function.prototype.toString = _patchedToString; } catch (e) {}
-  // Mark `fn` so fn.toString() reports a native body for `display`.
-  const mask = (fn, display) => { try { _masks.set(fn, display); } catch (e) {} return fn; };
+  // Make `fn` report a native body, `name` and `length`. Without the latter two,
+  // our own identifiers leak (e.g. fetch.name === 'wrappedFetch').
+  const mask = (fn, name, length) => {
+    try {
+      _masks.set(fn, 'function ' + name + '() { [native code] }');
+      Object.defineProperty(fn, 'name', { value: name, configurable: true });
+      Object.defineProperty(fn, 'length', { value: length, configurable: true });
+    } catch (e) {}
+    return fn;
+  };
 
   // Replace a method on `proto` with `impl`, masking its toString().
   const patchMethod = (proto, name, impl) => {
     if (!proto || typeof proto[name] !== 'function') { return; }
     const orig = proto[name];
     const wrapped = function(...args) { return impl.call(this, orig, args); };
-    mask(wrapped, 'function ' + name + '() { [native code] }');
+    mask(wrapped, name, orig.length);
     try {
       Object.defineProperty(proto, name, {
         value: wrapped, writable: true, enumerable: false, configurable: true,
@@ -56,7 +78,7 @@ constexpr char kSpoofBody[] = R"JS(
 
   // Define a spoofed accessor whose getter toString() also looks native.
   const defineGetter = (obj, name, getter) => {
-    mask(getter, 'function get ' + name + '() { [native code] }');
+    mask(getter, 'get ' + name, 0);
     try {
       Object.defineProperty(obj, name, {
         get: getter, enumerable: true, configurable: true,
@@ -85,10 +107,8 @@ constexpr char kSpoofBody[] = R"JS(
       }
       if (FP.do_not_track === true) {
         defineGetter(N, 'doNotTrack', () => '1');
-        defineGetter(N, 'msDoNotTrack', () => '1');
-        try { Object.defineProperty(window, 'doNotTrack', {
-          value: '1', enumerable: true, configurable: true,
-        }); } catch (e) {}
+        // Chrome has no navigator.msDoNotTrack or window.doNotTrack; defining
+        // them would give the spoof away.
       }
     }
   } catch (e) {}
@@ -132,18 +152,22 @@ constexpr char kSpoofBody[] = R"JS(
         if (isProtectedLocalUrl(input)) { return blockedFetch(); }
         return origFetch.apply(this, arguments);
       };
-      mask(wrappedFetch, 'function fetch() { [native code] }');
+      mask(wrappedFetch, 'fetch', origFetch.length);
       try { window.fetch = wrappedFetch; } catch (e) {}
     }
     if (window.XMLHttpRequest) {
       const originalOpen = XMLHttpRequest.prototype.open;
       const originalSend = XMLHttpRequest.prototype.send;
+      const blockedXhrs = pin(new WeakSet());
       patchMethod(XMLHttpRequest.prototype, 'open', function(orig, args) {
-        this.__monti_blocked_port__ = isProtectedLocalUrl(args[1]);
+        // Recorded before the native call: open() fires readystatechange
+        // synchronously and the page may call send() from that handler.
+        const blocked = isProtectedLocalUrl(args[1]);
+        try { blocked ? blockedXhrs.add(this) : blockedXhrs.delete(this); } catch (e) {}
         return originalOpen.apply(this, args);
       });
       patchMethod(XMLHttpRequest.prototype, 'send', function(orig, args) {
-        if (this.__monti_blocked_port__) {
+        if (blockedXhrs.has(this)) {
           try { this.abort(); } catch (e) {}
           throw new DOMException('NetworkError', 'NetworkError');
         }
@@ -162,7 +186,7 @@ constexpr char kSpoofBody[] = R"JS(
       try {
         Object.setPrototypeOf(WrappedWebSocket, NativeWebSocket);
         Object.defineProperty(window, 'WebSocket', {
-          value: mask(WrappedWebSocket, 'function WebSocket() { [native code] }'),
+          value: mask(WrappedWebSocket, 'WebSocket', NativeWebSocket.length),
           writable: true, enumerable: false, configurable: true,
         });
       } catch (e) {}
@@ -179,7 +203,7 @@ constexpr char kSpoofBody[] = R"JS(
       try {
         Object.setPrototypeOf(WrappedEventSource, NativeEventSource);
         Object.defineProperty(window, 'EventSource', {
-          value: mask(WrappedEventSource, 'function EventSource() { [native code] }'),
+          value: mask(WrappedEventSource, 'EventSource', NativeEventSource.length),
           writable: true, enumerable: false, configurable: true,
         });
       } catch (e) {}
@@ -200,8 +224,8 @@ constexpr char kSpoofBody[] = R"JS(
         return desc.set.call(this, isProtectedLocalUrl(value) ? blankBlockedUrl : value);
       };
       const getter = function() { return desc.get.call(this); };
-      mask(setter, 'function set ' + name + '() { [native code] }');
-      mask(getter, 'function get ' + name + '() { [native code] }');
+      mask(setter, 'set ' + name, 1);
+      mask(getter, 'get ' + name, 0);
       try {
         Object.defineProperty(proto, name, {
           get: getter, set: setter, enumerable: desc.enumerable, configurable: true,
@@ -334,9 +358,26 @@ constexpr char kSpoofBody[] = R"JS(
       const cameras = countFor('(?:camera|cam|video)');
       const microphones = countFor('(?:microphone|mic|audioinput)');
       const speakers = countFor('(?:speaker|audiooutput)');
+      // Chrome's ids are 64 lowercase hex characters, stable for one site but
+      // different on every other. Derive both from the seed and the origin.
+      const hexId = (label) => {
+        const text = label + '|' + window.origin;
+        let out = '';
+        for (let word = 0; word < 8; word++) {
+          let h = (seed ^ Math.imul(word + 1, 0x9e3779b1)) >>> 0;
+          for (let i = 0; i < text.length; i++) {
+            h = Math.imul(h ^ text.charCodeAt(i), 0x5bd1e995);
+            h ^= h >>> 15;
+          }
+          h = Math.imul(h ^ (h >>> 16), 0x85ebca6b);
+          h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
+          out += ((h ^ (h >>> 16)) >>> 0).toString(16).padStart(8, '0');
+        }
+        return out;
+      };
       const makeDevice = (kind, index, label) => Object.freeze({
-        deviceId: 'monti-' + kind + '-' + index + '-' + seed.toString(16),
-        groupId: 'monti-group-' + ((seed + index) >>> 0).toString(16),
+        deviceId: hexId(kind + '|' + index),
+        groupId: hexId('group|' + index),
         kind,
         label,
         toJSON() { return {
@@ -415,7 +456,7 @@ constexpr char kSpoofBody[] = R"JS(
   // ---- audio noise --------------------------------------------------------
   try {
     if (FP.audio_mode !== 'real' && FP.audio_mode !== 'off') {
-      const noised = new WeakSet();
+      const noised = pin(new WeakSet());
       patchMethod(AudioBuffer.prototype, 'getChannelData', function(orig, args) {
         const data = orig.apply(this, args);
         if (!noised.has(data)) {
@@ -453,6 +494,28 @@ bool ShouldInject(blink::WebLocalFrame* frame) {
          url.SchemeIs("data") || url.SchemeIs("ftp");
 }
 
+// Run-once guard. A frame's initial empty document and the first same-origin
+// document loaded into it share one window object, so the injector can run twice
+// on the same window. The mark is a V8 private property: it lives and dies with
+// the window object, and page script can neither read nor enumerate it.
+v8::Local<v8::Private> InjectedKey(v8::Isolate* isolate) {
+  return v8::Private::ForApi(
+      isolate,
+      v8::String::NewFromUtf8Literal(isolate, "fingerprint_spoof_injected"));
+}
+
+bool IsInjected(v8::Isolate* isolate, v8::Local<v8::Context> context) {
+  return context->Global()
+      ->HasPrivate(context, InjectedKey(isolate))
+      .FromMaybe(false);
+}
+
+void MarkInjected(v8::Isolate* isolate, v8::Local<v8::Context> context) {
+  context->Global()
+      ->SetPrivate(context, InjectedKey(isolate), v8::True(isolate))
+      .FromMaybe(false);
+}
+
 }  // namespace
 
 void InjectFingerprintSpoof(blink::WebLocalFrame* frame,
@@ -460,18 +523,32 @@ void InjectFingerprintSpoof(blink::WebLocalFrame* frame,
   if (!frame || fingerprint_json.empty() || !ShouldInject(frame)) {
     return;
   }
+  v8::Isolate* isolate = frame->GetAgentGroupScheduler()->Isolate();
+  v8::HandleScope handle_scope(isolate);
+  v8::Local<v8::Context> context = frame->MainWorldScriptContext();
+  if (context.IsEmpty()) {
+    return;
+  }
+  v8::Context::Scope context_scope(context);
+  if (IsInjected(isolate, context)) {
+    return;
+  }
+
   // Embed the fingerprint as a JS object literal (it is valid JSON, hence a
   // valid JS expression) and run the body once per window object.
   std::string script = base::StrCat({
       "(function(){try{",
-      "if(window.__monti_fp__)return;",
-      "window.__monti_fp__=true;",
       "var FP=", fingerprint_json, ";",
       kSpoofBody,
-      "}catch(e){}})();",
+      "}catch(e){}return true;})();",
   });
-  frame->ExecuteScript(
+  // The result is empty when the script did not run (e.g. scripting is disabled
+  // for this document); leave the window unmarked so a later document can retry.
+  v8::Local<v8::Value> result = frame->ExecuteScriptAndReturnValue(
       blink::WebScriptSource(blink::WebString::FromUtf8(script)));
+  if (!result.IsEmpty() && result->IsTrue()) {
+    MarkInjected(isolate, context);
+  }
 }
 
 }  // namespace monti
