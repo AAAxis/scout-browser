@@ -593,8 +593,8 @@ void StartupBrowserCreatorImpl::DetermineURLsAndLaunch(
       !IsMontiProfileLaunch(*command_line_) &&
       !command_line_->HasSwitch(switches::kAppId) &&
       !command_line_->HasSwitch(switches::kApp)) {
-    LOG(ERROR) << "Monti started without --monti-profile-launch; refusing to "
-                 "open a normal browsing session.";
+    LOG(ERROR) << "Scout Web Browser started without --monti-profile-launch; "
+                 "refusing to open a normal browsing session.";
     tabs = StartupTabs({StartupTab(MontiUnauthorizedLaunchUrl())});
     RestoreOrCreateBrowser(tabs, BrowserOpenBehavior::NEW,
                            /*restore_options=*/0, process_startup,
