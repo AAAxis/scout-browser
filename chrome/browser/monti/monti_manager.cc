@@ -61,7 +61,10 @@ namespace monti {
 
 namespace {
 
-constexpr char16_t kMontiSharedBookmarkFolderTitle[] = u"Monti Shared";
+constexpr char16_t kMontiSharedBookmarkFolderTitle[] = u"Scout Web Shared";
+// The title before the rename to Scout Web. Profiles that already have the
+// folder still carry it.
+constexpr char16_t kLegacySharedBookmarkFolderTitle[] = u"Monti Shared";
 constexpr char kMontiSharedBookmarkFolderMetaKey[] = "monti_shared_bookmarks";
 constexpr char kMontiSharedBookmarkFolderMetaValue[] = "1";
 
@@ -150,7 +153,8 @@ const bookmarks::BookmarkNode* FindSharedBookmarkFolder(
   }
   for (const auto& child : bookmark_bar->children()) {
     if (child->is_folder() &&
-        child->GetTitle() == kMontiSharedBookmarkFolderTitle) {
+        (child->GetTitle() == kMontiSharedBookmarkFolderTitle ||
+         child->GetTitle() == kLegacySharedBookmarkFolderTitle)) {
       return child.get();
     }
   }
@@ -181,6 +185,9 @@ void ApplySharedBookmarksToLoadedModel(
     folder = model->AddFolder(
         model->bookmark_bar_node(), model->bookmark_bar_node()->children().size(),
         kMontiSharedBookmarkFolderTitle, &meta);
+  } else if (folder->GetTitle() == kLegacySharedBookmarkFolderTitle) {
+    model->SetTitle(folder, kMontiSharedBookmarkFolderTitle,
+                    bookmarks::metrics::BookmarkEditSource::kOther);
   }
 
   model->BeginExtensiveChanges();
@@ -258,7 +265,7 @@ bool MontiManager::AtAutomationLimit(int active_count) const {
 void MontiManager::CreateProfile(const std::string& name,
                                  const std::string& proxy_id,
                                  ResultCallback callback) {
-  std::string profile_name = name.empty() ? "Monti Profile" : name;
+  std::string profile_name = name.empty() ? "Scout Web Agent" : name;
   ProfileManager::CreateMultiProfileAsync(
       base::UTF8ToUTF16(profile_name), profiles::GetPlaceholderAvatarIndex(),
       /*is_hidden=*/false,
@@ -269,7 +276,7 @@ void MontiManager::CreateProfile(const std::string& name,
 
 void MontiManager::CreateProfileFull(ProfileDraft draft,
                                      ResultCallback callback) {
-  draft.name = draft.name.empty() ? "Monti Profile" : draft.name;
+  draft.name = draft.name.empty() ? "Scout Web Agent" : draft.name;
   const std::u16string title = base::UTF8ToUTF16(draft.name);
   ProfileManager::CreateMultiProfileAsync(
       title, profiles::GetPlaceholderAvatarIndex(),

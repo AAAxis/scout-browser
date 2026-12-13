@@ -107,9 +107,9 @@ constexpr char kMontiUnauthorizedLaunchHtml[] =
     "h1{font-size:22px;margin:0 0 8px;color:#b3261e}"
     "p{color:#716b62;font-size:15px}</style></head>"
     "<body><main><h1>Direct launch blocked</h1>"
-    "<p>Monti Browser was started without going through Monti Anty, so no "
-    "proxy or fingerprint protection is in place. Refusing to browse -- open "
-    "a profile from Monti Anty instead.</p></main></body></html>";
+    "<p>Scout Web Browser was opened on its own, so no proxy or fingerprint "
+    "protection is in place. Open an agent from Scout Web instead.</p>"
+    "</main></body></html>";
 
 // "path?query" → (path, query)
 std::pair<std::string, std::string> SplitPathQuery(const std::string& raw) {
