@@ -50,6 +50,8 @@ stage="${OUT_DIR}/Monti Browser"
 archive_path="${OUT_DIR}/${ARCHIVE_NAME}"
 manifest_path="${OUT_DIR}/${MANIFEST_NAME}"
 
+node "$(dirname "$0")/check_browser_features.cjs" "${app_path}"
+
 rm -rf "${stage}" "${archive_path}"
 mkdir -p "${stage}"
 ditto "${app_path}" "${stage}/$(basename "${app_path}")"

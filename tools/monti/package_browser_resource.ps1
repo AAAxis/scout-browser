@@ -52,6 +52,11 @@ foreach ($dir in $runtimeDirs) {
   Copy-IfExists (Join-Path $browserRoot $dir) (Join-Path $stage $dir)
 }
 
+node (Join-Path $PSScriptRoot "check_browser_features.cjs") $stage
+if ($LASTEXITCODE -ne 0) {
+  throw "The built browser is missing a required feature."
+}
+
 Remove-Item -LiteralPath $archivePath -Force -ErrorAction SilentlyContinue
 Compress-Archive -LiteralPath $stage -DestinationPath $archivePath -Force
 
